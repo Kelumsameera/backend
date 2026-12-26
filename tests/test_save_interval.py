@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ class TestSaveInterval(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         pollers._saved_slot.clear()
         pollers._saved_status.clear()
+        pollers.pressure_status.clear()
         for p in (
             patch.multiple(
                 pollers.db,
@@ -48,6 +50,59 @@ class TestSaveInterval(unittest.IsolatedAsyncioTestCase):
             for status in ("ONLINE", "ONLINE", "OFFLINE", "OFFLINE", "ONLINE"):
                 await pollers._save_status("main_tank", "main_tank", status)
         self.assertEqual(3, pollers.db.upsert_device_status.await_count)
+
+    async def test_slow_gauge_does_not_delay_the_other(self):
+        seen = []
+
+        async def read(host, **_):
+            await asyncio.sleep(5 if host == "slow" else 0)
+            return 1.0
+
+        async def emit(event, data):
+            if event == "modbus_update":
+                seen.append(data["device"])
+
+        with patch.multiple(
+            pollers.settings,
+            pressure_production_ip="slow",
+            pressure_assembly_ip="fast",
+            pressure_poll_interval=0.01,
+        ), patch.object(pollers, "MIN_POLL_GAP", 0.01), patch.object(
+            pollers.modbus, "read_float32", read
+        ):
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(pollers.pressure_loop(emit), 0.5)
+        self.assertGreater(seen.count("assembly_clean_room"), 3)
+        self.assertNotIn("production_clean_room", seen)
+
+    async def test_silent_gauge_goes_offline_and_recovers(self):
+        events = []
+        started = asyncio.get_running_loop().time()
+
+        async def read(**_):
+            t = asyncio.get_running_loop().time() - started
+            return None if 0.1 < t < 0.4 else 8.0
+
+        async def emit(event, data):
+            if event == "pressure_status":
+                events.append(data["status"])
+
+        with patch.multiple(
+            pollers.settings,
+            pressure_poll_interval=0.01,
+            pressure_offline_after_seconds=0.1,
+        ), patch.object(pollers, "MIN_POLL_GAP", 0.01), patch.object(
+            pollers.modbus, "read_float32", read
+        ):
+            device = {"name": "production", "ip": "x", "unit": 1}
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(pollers._poll_single_pressure(device, emit), 0.7)
+        self.assertEqual(["ONLINE", "OFFLINE", "ONLINE"], events)
+
+    def test_read_time_is_part_of_the_interval(self):
+        with patch.object(pollers.time, "monotonic", return_value=100.4):
+            self.assertAlmostEqual(0.6, pollers._next_delay(100.0, 1.0))
+            self.assertEqual(pollers.MIN_POLL_GAP, pollers._next_delay(98.0, 1.0))
 
 
 if __name__ == "__main__":

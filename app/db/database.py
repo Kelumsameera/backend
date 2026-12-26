@@ -93,6 +93,20 @@ async def _init_schema(db: aiosqlite.Connection) -> None:
             bucket  TEXT NOT NULL,
             PRIMARY KEY (device, bucket)
         );
+
+        CREATE TABLE IF NOT EXISTS alert_events (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            device      TEXT NOT NULL,
+            kind        TEXT NOT NULL,   -- low | high | offline
+            message     TEXT NOT NULL,
+            worst       REAL,            -- lowest or highest value while it lasted
+            limit_value REAL,
+            unit        TEXT NOT NULL DEFAULT '',
+            started     TEXT NOT NULL,
+            ended       TEXT             -- NULL while the alert is open
+        );
+        CREATE INDEX IF NOT EXISTS idx_alert_started
+            ON alert_events (started);
         """)
     await db.commit()
 
@@ -169,6 +183,68 @@ async def query_device_status(device: str | None = None) -> list[dict[str, Any]]
         )
     rows = await cur.fetchall()
     return [dict(r) for r in rows]
+
+
+async def insert_alert(
+    device: str,
+    kind: str,
+    message: str,
+    worst: float | None,
+    limit_value: float | None,
+    unit: str,
+    started: str,
+) -> int:
+    db = await get_db()
+    cur = await db.execute(
+        "INSERT INTO alert_events (device, kind, message, worst, limit_value, unit, started) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (device, kind, message, worst, limit_value, unit, started),
+    )
+    await db.commit()
+    return cur.lastrowid
+
+
+async def update_alert(alert_id: int, worst: float | None, ended: str | None = None) -> None:
+    db = await get_db()
+    await db.execute(
+        "UPDATE alert_events SET worst = ?, ended = ? WHERE id = ?", (worst, ended, alert_id)
+    )
+    await db.commit()
+
+
+async def query_open_alerts() -> list[dict[str, Any]]:
+    db = await get_db()
+    cur = await db.execute("SELECT * FROM alert_events WHERE ended IS NULL ORDER BY id")
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def query_alerts(start: str, end: str) -> list[dict[str, Any]]:
+    """Alerts open at any time in the range, newest first."""
+    db = await get_db()
+    cur = await db.execute(
+        """
+        SELECT * FROM alert_events WHERE started <= ? AND (ended IS NULL OR ended >= ?)
+        ORDER BY started DESC, id DESC LIMIT ?
+        """,
+        (end, start, settings.history_max_rows),
+    )
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def query_chart(table: str, start: str, end: str, device: str, points: int) -> list[dict[str, Any]]:
+    """Readings of any period as at most about `points` averages, each with its min and max."""
+    column = {"pressure_readings": "value", "water_readings": "level"}[table]
+    seconds = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
+    db = await get_db()
+    cur = await db.execute(
+        f"""
+        SELECT device, AVG({column}) AS value, MIN({column}) AS low, MAX({column}) AS high,
+               COUNT(*) AS n, MIN(time) AS time
+        FROM {table} WHERE device = ? AND time >= ? AND time <= ?
+        GROUP BY CAST(strftime('%s', time) AS INTEGER) / ? ORDER BY time
+        """,
+        (device, start, end, max(1, int(seconds // points) + 1)),
+    )
+    return [dict(r) for r in await cur.fetchall()]
 
 
 # ── Reads ───────────────────────────────────────────────

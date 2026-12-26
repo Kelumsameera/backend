@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import router
 from app.config import settings
 from app.db import database as db
-from app.services import pollers
+from app.services import alerts, backup, pollers, reports
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,23 +50,16 @@ async def emit(event: str, data: dict) -> None:
 @sio.event
 async def connect(sid, environ):
     log.info("Client connected: %s", sid)
-    # Push latest pressure snapshot immediately
-    await sio.emit(
-        "modbus_update",
-        {
-            "device": "production_clean_room",
-            "value": pollers.latest_pressure["production_clean_room"],
-        },
-        to=sid,
-    )
-    await sio.emit(
-        "modbus_update",
-        {
-            "device": "assembly_clean_room",
-            "value": pollers.latest_pressure["assembly_clean_room"],
-        },
-        to=sid,
-    )
+    # Push latest pressure snapshot immediately. Only a gauge that is ONLINE sends
+    # its value: an old or never-read value must not look like a live reading.
+    for device, status in pollers.pressure_status.items():
+        await sio.emit("pressure_status", {"device": device, "status": status}, to=sid)
+        if status == "ONLINE":
+            await sio.emit(
+                "modbus_update",
+                {"device": device, "value": pollers.latest_pressure[device]},
+                to=sid,
+            )
 
     # Push latest FY600 snapshot immediately, one event per configured device.
     # This preserves the existing frontend contract while adding device/tank identity.
@@ -118,6 +111,9 @@ async def lifespan(app: FastAPI):
     _tasks.append(asyncio.create_task(pollers.pressure_loop(emit)))
     _tasks.append(asyncio.create_task(pollers.water_loop(emit)))
     _tasks.append(asyncio.create_task(pollers.cleanup_loop()))
+    _tasks.append(asyncio.create_task(alerts.alert_loop()))
+    _tasks.append(asyncio.create_task(backup.backup_loop()))
+    _tasks.append(asyncio.create_task(reports.report_loop()))
 
     log.info(
         "Pollers running | pressure every %.1fs | water every %.1fs | retention %dd",

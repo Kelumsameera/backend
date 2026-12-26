@@ -66,7 +66,7 @@ Keep secrets and host-specific values in a local `.env` file. Do not commit the 
 | ------- | ------- | ------- |
 | `SENSOR_HOST_*` | `replace-with-device-host` | Device gateway or controller host |
 | `POLL_INTERVAL_SECONDS` | `2.0` | Poll interval used by the backend |
-| `RETENTION_DAYS` | `14` | Number of days to retain raw readings |
+| `RETENTION_DAYS` | `365` | Number of days to retain raw readings |
 | `HISTORY_MAX_ROWS` | `5000` | Maximum rows returned by history APIs |
 | `DATABASE_PATH` | `./data/modbus.db` | SQLite database path |
 | `CLEANUP_INTERVAL_HOURS` | `6` | Automatic cleanup schedule |

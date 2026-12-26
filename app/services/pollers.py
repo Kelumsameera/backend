@@ -26,6 +26,8 @@ latest_pressure: dict[str, float] = {
     "production_clean_room": 0.0,
     "assembly_clean_room": 0.0,
 }
+# ONLINE / OFFLINE per gauge; a gauge is missing until its state is known
+pressure_status: dict[str, str] = {}
 latest_water: dict[str, Any] = {
     "level": 0.0,
     "setpoint": 0.0,
@@ -36,9 +38,17 @@ latest_fy600_devices: dict[str, dict[str, Any]] = {}
 
 EmitFn = Callable[[str, dict], Awaitable[None] | None]
 
+# Shortest pause between two polls of one device (seconds)
+MIN_POLL_GAP = 0.2
+
 # Clock-aligned save slot in which each device's reading / status was last stored
 _saved_slot: dict[str, int] = {}
 _saved_status: dict[str, tuple[int, str]] = {}
+
+
+def _next_delay(started: float, interval: float) -> float:
+    """Time left of the interval once the reads are done, leaving the device a short rest."""
+    return max(MIN_POLL_GAP, interval - (time.monotonic() - started))
 
 
 def _save_slot() -> int:
@@ -86,22 +96,44 @@ async def pressure_loop(emit: EmitFn) -> None:
         },
     ]
 
-    while True:
-        for d in devices:
-            try:
-                value = await modbus.read_float32(
-                    host=d["ip"],
-                    port=settings.pressure_port,
-                    unit=d["unit"],
-                    address=settings.pressure_register,
-                )
-                if value is None:
-                    continue
+    # One task per gauge, so a slow or unreachable one does not delay the other.
+    await asyncio.gather(*(_poll_single_pressure(d, emit) for d in devices))
 
+
+async def _set_pressure_status(device: str, status: str, emit: EmitFn) -> None:
+    if pressure_status.get(device) != status:
+        log.warning("Pressure gauge %s is %s", device, status)
+        pressure_status[device] = status
+        result = emit(
+            "pressure_status",
+            {"device": device, "status": status, "time": db.now_str()},
+        )
+        if asyncio.iscoroutine(result):
+            await result
+    error = None if status == "ONLINE" else "no reading from gauge"
+    await _save_status(device, device, status, last_error=error)
+
+
+async def _poll_single_pressure(d: dict[str, Any], emit: EmitFn) -> None:
+    last_good = time.monotonic()
+    while True:
+        started = time.monotonic()
+        value = None
+        try:
+            value = await modbus.read_float32(
+                host=d["ip"],
+                port=settings.pressure_port,
+                unit=d["unit"],
+                address=settings.pressure_register,
+            )
+            if value is None:
+                silent_for = time.monotonic() - last_good
+                if silent_for >= settings.pressure_offline_after_seconds:
+                    await _set_pressure_status(d["name"], "OFFLINE", emit)
+            else:
+                last_good = time.monotonic()
                 latest_pressure[d["name"]] = value
                 ts = db.now_str()
-
-                await _save_pressure(d["name"], value, ts)
 
                 result = emit(
                     "modbus_update",
@@ -110,10 +142,14 @@ async def pressure_loop(emit: EmitFn) -> None:
                 if asyncio.iscoroutine(result):
                     await result
 
-            except Exception as e:
-                log.error("Pressure poll %s: %s", d["name"], e)
+                await _set_pressure_status(d["name"], "ONLINE", emit)
+                await _save_pressure(d["name"], value, ts)
 
-        await asyncio.sleep(settings.pressure_poll_interval)
+        except Exception as e:
+            log.error("Pressure poll %s: %s", d["name"], e)
+
+        interval = settings.pressure_poll_interval
+        await asyncio.sleep(_next_delay(started, interval) if value is not None else interval)
 
 
 async def water_loop(emit: EmitFn) -> None:
@@ -188,6 +224,7 @@ async def _poll_single_fy600(cfg: dict[str, Any], emit: EmitFn) -> None:
     stale_after_seconds = int(cfg.get("stale_after_seconds") or 30)
 
     while True:
+        started = time.monotonic()
         try:
             # Perform per-register reads with explicit retry isolation and
             # return the tuple of values per device; no cross-device coupling.
@@ -316,7 +353,7 @@ async def _poll_single_fy600(cfg: dict[str, Any], emit: EmitFn) -> None:
             log.error("Water poll %s: %s", device, e)
             await _save_status(device, tank_id, status, last_error=str(e))
 
-        await asyncio.sleep(settings.fy600_poll_interval)
+        await asyncio.sleep(_next_delay(started, settings.fy600_poll_interval))
 
 
 async def _read_with_retry(
