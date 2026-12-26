@@ -3,7 +3,7 @@ Background async pollers.
 
 - One task per logical device group
 - Bounded in-memory state (latest values only)
-- Persist every successful read
+- Emit every successful read, persist one per device per save interval
 - Emit Socket.IO events matching the TSX frontend contract
 """
 
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime
 from typing import Any, Callable, Awaitable
 
@@ -34,6 +35,41 @@ latest_water: dict[str, Any] = {
 latest_fy600_devices: dict[str, dict[str, Any]] = {}
 
 EmitFn = Callable[[str, dict], Awaitable[None] | None]
+
+# Clock-aligned save slot in which each device's reading / status was last stored
+_saved_slot: dict[str, int] = {}
+_saved_status: dict[str, tuple[int, str]] = {}
+
+
+def _save_slot() -> int:
+    return int(time.time() // settings.db_save_interval_seconds)
+
+
+async def _save_pressure(device: str, value: float, ts: str) -> None:
+    slot = _save_slot()
+    if _saved_slot.get(device) == slot:
+        return
+    await db.insert_pressure(device, value, ts)
+    _saved_slot[device] = slot
+
+
+async def _save_water(
+    device: str, level: float, setpoint: float, output: float, ts: str
+) -> None:
+    slot = _save_slot()
+    if _saved_slot.get(device) == slot:
+        return
+    await db.insert_water(level, setpoint, output, device=device, ts=ts)
+    _saved_slot[device] = slot
+
+
+async def _save_status(device: str, tank_id: str, status: str, **fields: Any) -> None:
+    """Store status changes at once, and an unchanged status once per slot."""
+    current = (_save_slot(), status)
+    if _saved_status.get(device) == current:
+        return
+    await db.upsert_device_status(device, tank_id, status, **fields)
+    _saved_status[device] = current
 
 
 async def pressure_loop(emit: EmitFn) -> None:
@@ -65,7 +101,7 @@ async def pressure_loop(emit: EmitFn) -> None:
                 latest_pressure[d["name"]] = value
                 ts = db.now_str()
 
-                await db.insert_pressure(d["name"], value, ts)
+                await _save_pressure(d["name"], value, ts)
 
                 result = emit(
                     "modbus_update",
@@ -202,7 +238,7 @@ async def _poll_single_fy600(cfg: dict[str, Any], emit: EmitFn) -> None:
                     "status": status,
                     "time": db.now_str(),
                 }
-                await db.upsert_device_status(
+                await _save_status(
                     device, tank_id, status, last_error="all registers unavailable"
                 )
                 await emit(
@@ -247,8 +283,8 @@ async def _poll_single_fy600(cfg: dict[str, Any], emit: EmitFn) -> None:
                 "time": db.now_str(),
             }
             ts = db.now_str()
-            await db.insert_water(level, setpoint, output, device=device, ts=ts)
-            await db.upsert_device_status(device, tank_id, status, last_seen=ts)
+            await _save_water(device, level, setpoint, output, ts)
+            await _save_status(device, tank_id, status, last_seen=ts)
 
             result = emit(
                 "water_tank_update",
@@ -278,7 +314,7 @@ async def _poll_single_fy600(cfg: dict[str, Any], emit: EmitFn) -> None:
                 "time": db.now_str(),
             }
             log.error("Water poll %s: %s", device, e)
-            await db.upsert_device_status(device, tank_id, status, last_error=str(e))
+            await _save_status(device, tank_id, status, last_error=str(e))
 
         await asyncio.sleep(settings.fy600_poll_interval)
 

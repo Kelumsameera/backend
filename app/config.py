@@ -1,6 +1,6 @@
 from typing import Any
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_FY600_DEVICES: list[dict[str, Any]] = [
@@ -135,6 +135,10 @@ class Settings(BaseSettings):
         return value
 
     # Storage protection
+    # Readings are saved once per this many seconds per device; live values are
+    # still polled and emitted on every poll. Keep it under 300: the water
+    # consumption query ignores gaps longer than 5 minutes.
+    db_save_interval_seconds: int = Field(default=60, ge=1, le=300)
     retention_days: int = 14
     history_max_rows: int = 5000
     cleanup_interval_hours: float = 6.0
